@@ -685,9 +685,15 @@ std::string makeThreadName(unsigned netId, uint32_t uid) {
 extern "C" int ADnsHelper_init();
 extern "C" int ADnsHelper_isUidNetworkingBlocked(uid_t, bool);
 
+// Cleared when ADnsHelper_init() reports the kernel has no eBPF support.
+bool gUidNetworkingBlockedAvailable = true;
+
 bool isUidNetworkingBlocked(uid_t uid, unsigned netId) {
     static const bool hasBPF = isAtLeastT();  // Related BPF maps were only mainlined from T.
     if (!hasBPF) return false;
+
+    // The helper never initialized, so there are no BPF maps to consult.
+    if (!gUidNetworkingBlockedAvailable) return false;
 
     // The enforceDnsUid is an OEM feature that sets DNS packet with AID_DNS instead of the
     // application's UID. Its DNS packets are not subject to certain network restriction features.
@@ -717,7 +723,19 @@ DnsProxyListener::DnsProxyListener() : FrameworkListener(SOCKET_NAME) {
     mGetDnsNetIdCommand = std::make_unique<GetDnsNetIdCommand>();
     registerCmd(mGetDnsNetIdCommand.get());
 
-    if (ADnsHelper_init()) abort();
+    if (int ret = ADnsHelper_init(); ret != 0) {
+        // ADnsHelper_init returns -ENOSYS on kernels without eBPF. Tolerate it instead of
+        // abort()ing and killing netd; DNS still resolves, just without per-UID network
+        // blocking.
+        if (ret == -ENOSYS) {
+            LOG(WARNING) << "ADnsHelper_init returned ENOSYS (legacy kernel, no BPF) - "
+                            "continuing without UID network blocking";
+            gUidNetworkingBlockedAvailable = false;
+        } else {
+            LOG(ERROR) << "ADnsHelper_init failed: " << strerror(-ret);
+            abort();
+        }
+    }
 }
 
 void DnsProxyListener::Handler::spawn() {
